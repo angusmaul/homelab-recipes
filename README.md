@@ -17,7 +17,7 @@ trusting a success response.
 | [petlibro-feeder](petlibro-feeder/) | "Hey Google, feed the cat" for a PetLibro feeder: fails loudly, never over-dispenses, and self-heals the integration after a bad boot |
 | [karaoke-tidy](karaoke-tidy/) | File the songs guests add to a PiKaraoke library from their phones, each night, with n8n and two local Ollama models that have to agree on the language. [Article](https://geekconsulting.au/writing/karaoke-server-homelab-ai/) |
 | [thingport-lxc](thingport-lxc/) | Build a Proxmox LXC running [Thingport](https://github.com/TautvydasDerzinskas/Thingport), the 3D-model library, from pinned Docker images, with its library and consume folder on the node or a NAS |
-| [study-aircon](study-aircon/) | Run a window aircon in Home Assistant on presence, spare solar and power prices: solar only moves the target, an open window or an empty battery means fan only, and a change by hand wins |
+| [study-aircon](study-aircon/) | Run a window aircon in Home Assistant on presence, spare solar and power prices: solar only moves the target, an open window or an empty battery means fan only, and a change by hand wins. [Article](https://geekconsulting.au/writing/study-aircon-brain/) |
 
 Placeholders look like `__UPPER_SNAKE__`; `grep -o "__[A-Z_]*__"` finds any left.
 
