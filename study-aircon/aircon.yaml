@@ -1,0 +1,857 @@
+# Window aircon rules: cool the room while someone is in it, lean on spare solar, and pre-cool the
+# empty room on spare solar. Copied from the deployed automations with house-specific IDs replaced
+# and one link removed (pre-cool giving way to a solar-heated spa). Helpers: helpers.yaml.
+#
+# THE RULE THAT SHAPES EVERYTHING: solar never switches the aircon on or off while someone is in the
+# room. It only moves the setpoint, and the unit's own thermostat cycles the compressor.
+#
+# input_select.aircon_reason records why it is running (off, occupied, precool, manual, fan) and is
+# always written BEFORE the aircon is changed, so a rule's own change can be told from a person's.
+# Cooling only: the rules set cool, fan_only or off, and aircon_deploy.py refuses anything else.
+
+automations:
+  - id: aircon_on_occupied
+    alias: "Aircon: on when occupied"
+    description: >-
+      Cools the room when someone has been in it 3 min and the room is at or above
+      aircon_start_temp, takes over a running pre-cool when someone arrives, or goes back from
+      fan (empty battery) to cool once that has cleared and the compressor has rested 15 min. Setpoint: solar
+      (24) if the 10-min spare is above solar_on or import is negative, grid (26) otherwise. Needs the
+      compressor stopped 15 min first (compressor_stopped). Leaves a manual change alone (reason manual).
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: __PRESENCE_A__
+        to: "on"
+        for:
+          minutes: 3
+      - trigger: state
+        entity_id: __PRESENCE_B__
+        to: "on"
+        for:
+          minutes: 3
+      - trigger: numeric_state
+        entity_id: __ROOM_TEMP__
+        above: input_number.aircon_start_temp
+      - trigger: state
+        entity_id: input_boolean.aircon_auto
+        to: "on"
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.aircon_auto
+        state: "on"
+      - condition: not   # window open, or override "keep off"
+        conditions:
+          - condition: state
+            entity_id: input_select.aircon_override
+            state: keep off
+          - condition: state
+            entity_id: __WINDOW_OPEN__
+            state: "on"
+      - condition: not   # battery at reserve and import at or above 30c: stays off
+        conditions:
+          - condition: state
+            entity_id: binary_sensor.aircon_battery_empty
+            state: "on"
+      - condition: or
+        conditions:
+          - condition: state
+            entity_id: __PRESENCE_A__
+            state: "on"
+          - condition: state
+            entity_id: __PRESENCE_B__
+            state: "on"
+      - condition: or
+        conditions:
+          - condition: state   # someone walked into a pre-cool: it becomes theirs
+            entity_id: input_select.aircon_reason
+            state: precool
+          - condition: and   # back from fan (empty battery, window) once the compressor has rested 15 min
+            conditions:
+              - condition: state
+                entity_id: input_select.aircon_reason
+                state: fan
+              - condition: state
+                entity_id: __AIRCON_CLIMATE__
+                state: fan_only
+              - condition: template   # compressor rest, not time in fan only
+                value_template: >
+                  {{ now().timestamp() - as_timestamp(states('input_datetime.aircon_compressor_stopped'), 0) >= 900 }}
+          - condition: and
+            conditions:
+              - condition: state
+                entity_id: input_select.aircon_reason
+                state: "off"
+              - condition: state   # false while unavailable
+                entity_id: __AIRCON_CLIMATE__
+                state: "off"
+              # Min compressor rest: 15 min since COOLING stopped, not since the unit went off. Counted
+              # from "off", a fan that stopped 27 s before someone walked in made them wait 15 min for
+              # a compressor that had been idle since the day before.
+              - condition: template
+                value_template: >
+                  {{ now().timestamp() - as_timestamp(states('input_datetime.aircon_compressor_stopped'), 0) >= 900 }}
+              - condition: template   # room sensor first, the unit's own reading if it is down
+                value_template: >
+                  {% set t = states('__ROOM_TEMP__') %}
+                  {% set t = t | float if is_number(t) else state_attr('__AIRCON_CLIMATE__', 'current_temperature') | float(0) %}
+                  {{ t >= states('input_number.aircon_start_temp') | float(27) }}
+    actions:
+      - variables:
+          target: >
+            {% set sp = states('sensor.aircon_solar_spare_10m_avg') | float(-99999) %}
+            {% if is_state('binary_sensor.aircon_price_hold', 'on') %}{{ states('input_number.aircon_grid_setpoint') | int(26) + 1 }}
+            {% elif is_state('binary_sensor.import_price_negative', 'on')
+                  or sp >= states('input_number.aircon_solar_on') | float(800) %}
+            {{ states('input_number.aircon_solar_setpoint') | int(24) }}
+            {% else %}{{ states('input_number.aircon_grid_setpoint') | int(26) }}{% endif %}
+      - action: input_number.set_value   # set the record BEFORE the change, so it is never "manual"
+        target:
+          entity_id: input_number.aircon_commanded_temp
+        data:
+          value: "{{ target }}"
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.aircon_reason
+        data:
+          option: occupied
+      - if:
+          - condition: not
+            conditions:
+              - condition: state
+                entity_id: __AIRCON_CLIMATE__
+                state: cool
+        then:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              hvac_mode: cool
+      - if:
+          - condition: template
+            value_template: "{{ state_attr('__AIRCON_CLIMATE__', 'temperature') | int(0) != target | int }}"
+        then:
+          - action: climate.set_temperature
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              temperature: "{{ target | int }}"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.aircon_last_setpoint
+        data:
+          timestamp: "{{ now().timestamp() }}"
+
+  - id: aircon_setpoint_follows_solar
+    alias: "Aircon: setpoint follows solar"
+    description: >-
+      While cooling an occupied room, moves the setpoint between solar (24) and grid (26) on the
+      10-min spare: solar at or above solar_on (800 W) or on negative import, grid below solar_off
+      (200 W), and no change in between. At most one change per 20 min. Never switches the aircon
+      on or off, and leaves a manual change alone.
+    mode: queued   # a hold switching off while it runs must not be dropped
+    max: 2
+    max_exceeded: silent
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.aircon_solar_spare_10m_avg
+        above: input_number.aircon_solar_on
+      - trigger: numeric_state
+        entity_id: sensor.aircon_solar_spare_10m_avg
+        below: input_number.aircon_solar_off
+      - trigger: state
+        entity_id: binary_sensor.import_price_negative
+      - trigger: state
+        entity_id: binary_sensor.aircon_price_hold
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.aircon_auto
+        state: "on"
+      - condition: state
+        entity_id: input_select.aircon_reason
+        state: occupied
+      - condition: state
+        entity_id: __AIRCON_CLIMATE__
+        state: cool
+      - condition: template   # 20 min between changes, except going into or out of a price hold
+        value_template: >
+          {% set cur = states('input_number.aircon_commanded_temp') | int(0) %}
+          {% set warm = states('input_number.aircon_grid_setpoint') | int(26) + 1 %}
+          {% set hold = is_state('binary_sensor.aircon_price_hold', 'on') %}
+          {{ now().timestamp() - as_timestamp(states('input_datetime.aircon_last_setpoint'), 0) >= 1200
+             or (hold and cur != warm) or (not hold and cur == warm) }}
+    actions:
+      - variables:
+          current: "{{ states('input_number.aircon_commanded_temp') | int(26) }}"
+          target: >
+            {% set sp = states('sensor.aircon_solar_spare_10m_avg') | float(-99999) %}
+            {% set solar = states('input_number.aircon_solar_setpoint') | int(24) %}
+            {% set grid = states('input_number.aircon_grid_setpoint') | int(26) %}
+            {% if is_state('binary_sensor.aircon_price_hold', 'on') %}{{ grid + 1 }}
+            {% elif is_state('binary_sensor.import_price_negative', 'on')
+                  or sp >= states('input_number.aircon_solar_on') | float(800) %}{{ solar }}
+            {% elif sp < states('input_number.aircon_solar_off') | float(200) %}{{ grid }}
+            {% else %}{{ current if current in [solar, grid] else grid }}{% endif %}
+      - condition: template
+        value_template: "{{ target | int != current | int }}"
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.aircon_commanded_temp
+        data:
+          value: "{{ target }}"
+      - action: climate.set_temperature
+        target:
+          entity_id: __AIRCON_CLIMATE__
+        data:
+          temperature: "{{ target | int }}"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.aircon_last_setpoint
+        data:
+          timestamp: "{{ now().timestamp() }}"
+
+  - id: aircon_off_on_empty_battery
+    alias: "Aircon: fan only when the battery is empty"
+    description: >-
+      Once the battery is within 2 % of its reserve and import is at or above
+      aircon_battery_empty_import (30c), binary_sensor.aircon_battery_empty is on and the
+      compressor stops. Someone in the room: fan only (reason fan; from cool after its 30-min minimum
+      run, or straight away if the rules had it off). Empty room: a running pre-cool goes off. A
+      manual change is left alone. "On when occupied" won't cool again while the sensor is on.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.aircon_battery_empty
+        to: "on"
+      - trigger: state
+        entity_id: __PRESENCE_A__
+        to: "on"
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.aircon_auto
+        state: "on"
+      - condition: state
+        entity_id: binary_sensor.aircon_battery_empty
+        state: "on"
+      - condition: state
+        entity_id: input_select.aircon_reason
+        state: [occupied, precool, "off"]
+      - condition: template   # min on-time for a running compressor; the 5-min re-check comes back for it
+        value_template: >
+          {{ states('__AIRCON_CLIMATE__') in ['off', 'fan_only']
+             or (now() - states.__AIRCON_CLIMATE__.last_changed).total_seconds() >= 1800 }}
+      - condition: template   # off with nobody in: nothing to do
+        value_template: >
+          {{ not is_state('input_select.aircon_reason', 'off')
+             or is_state('__PRESENCE_A__', 'on')
+             or is_state('__PRESENCE_B__', 'on') }}
+    actions:
+      - variables:
+          occupied: >-
+            {{ is_state('__PRESENCE_A__', 'on')
+               or is_state('__PRESENCE_B__', 'on') }}
+          was: "{{ states('__AIRCON_CLIMATE__') }}"
+      - if:
+          - condition: template
+            value_template: "{{ occupied }}"
+        then:
+          - action: input_select.select_option   # the record first, so it is never "manual"
+            target:
+              entity_id: input_select.aircon_reason
+            data:
+              option: fan
+          - if:
+              - condition: not
+                conditions:
+                  - condition: state
+                    entity_id: __AIRCON_CLIMATE__
+                    state: fan_only
+            then:
+              - action: climate.set_hvac_mode
+                target:
+                  entity_id: __AIRCON_CLIMATE__
+                data:
+                  hvac_mode: fan_only
+        else:
+          - action: input_select.select_option
+            target:
+              entity_id: input_select.aircon_reason
+            data:
+              option: "off"
+          - if:
+              - condition: not
+                conditions:
+                  - condition: state
+                    entity_id: __AIRCON_CLIMATE__
+                    state: "off"
+            then:
+              - action: climate.set_hvac_mode
+                target:
+                  entity_id: __AIRCON_CLIMATE__
+                data:
+                  hvac_mode: "off"
+      - action: logbook.log
+        data:
+          name: Aircon
+          entity_id: __AIRCON_CLIMATE__
+          message: >-
+            {{ 'fan only' if occupied else 'off' }} (was {{ was }}): battery
+            {{ states('__BATTERY_SOC__') | float(0) | round(0) | int }} %
+            (reserve {{ states('__BATTERY_RESERVE__') | int(0) }} %), import
+            {{ (states('__IMPORT_PRICE__') | float(0) * 100) | round(1) }}c
+
+  - id: aircon_off_when_empty
+    alias: "Aircon: off when the room is empty"
+    description: >-
+      When nobody has been in the room for 20 min: an aircon running for someone (reason occupied,
+      fan or manual) turns into a pre-cool if pre-cool would start now, otherwise goes off, but only after
+      it has run 30 min (compressor only: fan only goes off at once; re-checked every 5 min). A manual
+      off is forgotten here, so the rules take over again next time. Presence unavailable counts as
+      empty (fail safe = off).
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: __PRESENCE_A__
+        from: "on"
+        for:
+          minutes: 20
+      - trigger: state
+        entity_id: __PRESENCE_B__
+        from: "on"
+        for:
+          minutes: 20
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.aircon_auto
+        state: "on"
+      - condition: state
+        entity_id: input_select.aircon_reason
+        state: [occupied, manual, fan]
+      - condition: template   # neither half of the presence sensor has said "on" for 20 min
+        value_template: >
+          {% set o = states.__PRESENCE_A__ %}
+          {% set m = states.__PRESENCE_B__ %}
+          {{ (o is none or (o.state != 'on' and (now() - o.last_changed).total_seconds() >= 1200))
+             and (m is none or (m.state != 'on' and (now() - m.last_changed).total_seconds() >= 1200)) }}
+    actions:
+      - if:
+          - condition: state
+            entity_id: __AIRCON_CLIMATE__
+            state: "off"
+        then:
+          - action: input_select.select_option
+            target:
+              entity_id: input_select.aircon_reason
+            data:
+              option: "off"
+          - stop: "Already off: reason reset"
+      - condition: template   # min on-time protects the compressor only; fan_only stops at once
+        value_template: >
+          {{ is_state('__AIRCON_CLIMATE__', 'fan_only')
+             or (now() - states.__AIRCON_CLIMATE__.last_changed).total_seconds() >= 1800 }}
+      - if:
+          - condition: state
+            entity_id: binary_sensor.aircon_precool_ok
+            state: "on"
+          - condition: template   # no pre-cool at a high price, or on "keep off"
+            value_template: >-
+              {{ not is_state('binary_sensor.aircon_price_hold', 'on')
+                 and not is_state('input_select.aircon_override', 'keep off')
+                 and not is_state('__WINDOW_OPEN__', 'on') }}
+          - condition: template   # from fan only: the compressor must have rested 15 min first
+            value_template: >-
+              {{ not is_state('__AIRCON_CLIMATE__', 'fan_only')
+                 or now().timestamp() - as_timestamp(states('input_datetime.aircon_compressor_stopped'), 0) >= 900 }}
+        then:
+          - variables:
+              solar: "{{ states('input_number.aircon_solar_setpoint') | int(24) }}"
+          - action: input_number.set_value
+            target:
+              entity_id: input_number.aircon_commanded_temp
+            data:
+              value: "{{ solar }}"
+          - action: input_select.select_option
+            target:
+              entity_id: input_select.aircon_reason
+            data:
+              option: precool
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              hvac_mode: cool
+          - action: climate.set_temperature
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              temperature: "{{ solar | int }}"
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.aircon_last_setpoint
+            data:
+              timestamp: "{{ now().timestamp() }}"
+        else:
+          - action: input_select.select_option
+            target:
+              entity_id: input_select.aircon_reason
+            data:
+              option: "off"
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              hvac_mode: "off"
+
+  - id: aircon_precool_start
+    alias: "Aircon: pre-cool on spare solar"
+    description: >-
+      Cools the empty room to the solar setpoint when binary_sensor.aircon_precool_ok is on
+      (11:00 to 16:30, battery at battery_soc_min, room above the grid setpoint, 10-min AND live
+      spare at or above precool_spare). Needs the compressor
+      stopped 15 min first (compressor_stopped).
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.aircon_precool_ok
+        to: "on"
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.aircon_auto
+        state: "on"
+      - condition: state
+        entity_id: input_select.aircon_reason
+        state: "off"
+      - condition: state
+        entity_id: binary_sensor.aircon_precool_ok
+        state: "on"
+      - condition: not   # window open, or override "keep off"
+        conditions:
+          - condition: state
+            entity_id: input_select.aircon_override
+            state: keep off
+          - condition: state
+            entity_id: __WINDOW_OPEN__
+            state: "on"
+      - condition: template   # no pre-cool at a high price
+        value_template: "{{ not is_state('binary_sensor.aircon_price_hold', 'on') }}"
+      - condition: state
+        entity_id: __AIRCON_CLIMATE__
+        state: "off"
+      - condition: template   # min compressor rest, 15 min since cooling stopped
+        value_template: >
+          {{ now().timestamp() - as_timestamp(states('input_datetime.aircon_compressor_stopped'), 0) >= 900 }}
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: __PRESENCE_A__
+            state: "on"
+          - condition: state
+            entity_id: __PRESENCE_B__
+            state: "on"
+    actions:
+      - variables:
+          solar: "{{ states('input_number.aircon_solar_setpoint') | int(24) }}"
+      - action: input_number.set_value
+        target:
+          entity_id: input_number.aircon_commanded_temp
+        data:
+          value: "{{ solar }}"
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.aircon_reason
+        data:
+          option: precool
+      - action: climate.set_hvac_mode
+        target:
+          entity_id: __AIRCON_CLIMATE__
+        data:
+          hvac_mode: cool
+      - action: climate.set_temperature
+        target:
+          entity_id: __AIRCON_CLIMATE__
+        data:
+          temperature: "{{ solar | int }}"
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.aircon_last_setpoint
+        data:
+          timestamp: "{{ now().timestamp() }}"
+
+  - id: aircon_precool_stop
+    alias: "Aircon: pre-cool stops"
+    description: >-
+      Ends a pre-cool once it has run 30 min and: the 10-min spare is below minus stop_deficit
+      (a real deficit with the aircon's own draw added back), or it is 16:30 or later, or a price hold is on.
+      Unavailable spare counts as deficit (fail safe = off).
+    mode: single
+    triggers:
+      - trigger: time_pattern
+        minutes: "/5"
+      - trigger: time
+        at: "16:30:00"
+      - trigger: state
+        entity_id: binary_sensor.aircon_price_hold
+        to: "on"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.aircon_auto
+        state: "on"
+      - condition: state
+        entity_id: input_select.aircon_reason
+        state: precool
+      - condition: template
+        value_template: >
+          {{ is_state('__AIRCON_CLIMATE__', 'off')
+             or (now() - states.__AIRCON_CLIMATE__.last_changed).total_seconds() >= 1800 }}
+      - condition: template
+        value_template: >
+          {% set avg = states('sensor.aircon_solar_spare_10m_avg') | float(-99999) %}
+          {{ is_state('__AIRCON_CLIMATE__', 'off')
+             or is_state('binary_sensor.aircon_price_hold', 'on')
+             or avg < -(states('input_number.aircon_stop_deficit') | float(300))
+             or now().strftime('%H:%M') >= '16:30' }}
+    actions:
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.aircon_reason
+        data:
+          option: "off"
+      - if:
+          - condition: not
+            conditions:
+              - condition: state
+                entity_id: __AIRCON_CLIMATE__
+                state: "off"
+        then:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              hvac_mode: "off"
+
+  - id: aircon_keep_off
+    alias: "Aircon: keep off (window open or override)"
+    description: >-
+      While the override is "keep off", the aircon is switched off at once, with no minimum run, and
+      again within 5 min of anything turning it on, the remote and the phone app included. Once the
+      room window has been open 1 min, only the COMPRESSOR is kept off: cool, dry or heat goes to fan
+      only if someone is in the room and the master switch is on (reason fan), otherwise off; fan
+      only is left running.
+      Works whether or not the master switch is on. Ends when the window is closed and the override
+      is auto; the normal rules then take over.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_select.aircon_override
+        to: keep off
+      - trigger: state
+        entity_id: __WINDOW_OPEN__
+        to: "on"
+        for:
+          minutes: 1
+      - trigger: state
+        entity_id: __AIRCON_CLIMATE__
+        to: [cool, fan_only, dry, heat, heat_cool, auto]
+        for:
+          seconds: 15
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: or
+        conditions:
+          - condition: state
+            entity_id: input_select.aircon_override
+            state: keep off
+          - condition: and   # window open: only a running compressor is stopped
+            conditions:
+              - condition: state
+                entity_id: __WINDOW_OPEN__
+                state: "on"
+                for:
+                  minutes: 1
+              - condition: state
+                entity_id: __AIRCON_CLIMATE__
+                state: [cool, dry, heat, heat_cool, auto]
+    actions:
+      - variables:
+          was: "{{ states('__AIRCON_CLIMATE__') }}"
+          keep_off: "{{ is_state('input_select.aircon_override', 'keep off') }}"
+          why: "{{ 'override keep off' if keep_off else 'room window open' }}"
+          fan: >-
+            {{ not keep_off and is_state('input_boolean.aircon_auto', 'on')
+               and (is_state('__PRESENCE_A__', 'on')
+                    or is_state('__PRESENCE_B__', 'on')) }}
+      - if:
+          - condition: template
+            value_template: "{{ fan }}"
+        then:
+          - action: input_select.select_option   # the record first, so it is never "manual"
+            target:
+              entity_id: input_select.aircon_reason
+            data:
+              option: fan
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              hvac_mode: fan_only
+          - action: logbook.log
+            data:
+              name: Aircon
+              entity_id: __AIRCON_CLIMATE__
+              message: "was {{ was }}: set to fan only ({{ why }}, someone in the room)"
+          - stop: Fan only
+      - action: input_select.select_option   # the record first, so it is never "manual"
+        target:
+          entity_id: input_select.aircon_reason
+        data:
+          option: "off"
+      - if:
+          - condition: not
+            conditions:
+              - condition: state
+                entity_id: __AIRCON_CLIMATE__
+                state: ["off", unavailable, unknown]
+        then:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              hvac_mode: "off"
+          - action: logbook.log
+            data:
+              name: Aircon
+              entity_id: __AIRCON_CLIMATE__
+              message: "was {{ was }}: set to off ({{ why }})"
+
+  - id: aircon_window_fan
+    alias: "Aircon: fan only when warm with the window open"
+    description: >-
+      With the room window open (1 min), the override auto, someone in the room
+      (3 min) and the room at or above aircon_start_temp, the aircon runs FAN ONLY instead of
+      staying off (reason fan). No compressor rest is needed for the fan. When the window closes,
+      "on when occupied" moves it from fan to cool once the compressor has rested 15 min; an empty room
+      turns it off through "off when the room is empty". A manual off is left alone.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: __WINDOW_OPEN__
+        to: "on"
+        for:
+          minutes: 1
+      - trigger: state
+        entity_id: __PRESENCE_A__
+        to: "on"
+        for:
+          minutes: 3
+      - trigger: state
+        entity_id: __PRESENCE_B__
+        to: "on"
+        for:
+          minutes: 3
+      - trigger: numeric_state
+        entity_id: __ROOM_TEMP__
+        above: input_number.aircon_start_temp
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.aircon_auto
+        state: "on"
+      - condition: not
+        conditions:
+          - condition: state
+            entity_id: input_select.aircon_override
+            state: keep off
+      - condition: state
+        entity_id: __WINDOW_OPEN__
+        state: "on"
+        for:
+          minutes: 1
+      - condition: state
+        entity_id: input_select.aircon_reason
+        state: "off"
+      - condition: state
+        entity_id: __AIRCON_CLIMATE__
+        state: "off"
+      - condition: or
+        conditions:
+          - condition: state
+            entity_id: __PRESENCE_A__
+            state: "on"
+          - condition: state
+            entity_id: __PRESENCE_B__
+            state: "on"
+      - condition: template   # room sensor first, the unit's own reading if it is down
+        value_template: >
+          {% set t = states('__ROOM_TEMP__') %}
+          {% set t = t | float if is_number(t) else state_attr('__AIRCON_CLIMATE__', 'current_temperature') | float(0) %}
+          {{ t >= states('input_number.aircon_start_temp') | float(27) }}
+    actions:
+      - action: input_select.select_option   # the record first, so it is never "manual"
+        target:
+          entity_id: input_select.aircon_reason
+        data:
+          option: fan
+      - action: climate.set_hvac_mode
+        target:
+          entity_id: __AIRCON_CLIMATE__
+        data:
+          hvac_mode: fan_only
+      - action: logbook.log
+        data:
+          name: Aircon
+          entity_id: __AIRCON_CLIMATE__
+          message: >-
+            fan only (room window open, room
+            {{ states('__ROOM_TEMP__') }} °C)
+
+  - id: aircon_compressor_stopped
+    alias: "Aircon: record when the compressor stops"
+    description: >-
+      Writes input_datetime.aircon_compressor_stopped whenever the aircon
+      leaves a compressor mode (cool, dry, heat, heat_cool, auto) for off, fan only or unavailable.
+      "On when occupied" and pre-cool count their 15-min compressor rest from this, so time spent in
+      fan only or off with an idle compressor counts. Works whether or not the master switch is on.
+    mode: queued
+    max: 5
+    triggers:
+      - trigger: state
+        entity_id: __AIRCON_CLIMATE__
+        from: [cool, dry, heat, heat_cool, auto]
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.to_state.state not in ['cool', 'dry', 'heat', 'heat_cool', 'auto'] }}"
+    actions:
+      - action: input_datetime.set_datetime
+        target:
+          entity_id: input_datetime.aircon_compressor_stopped
+        data:
+          timestamp: "{{ now().timestamp() }}"
+
+  - id: aircon_manual_change
+    alias: "Aircon: notice a manual change"
+    description: >-
+      When the aircon's mode or setpoint has differed from what the rules last set for 1 min (the
+      dashboard, the phone app or the remote), marks reason manual. The rules then leave it
+      alone until the room has been empty 20 min. The 1-min wait covers Tuya Local's confirm delay.
+    mode: single
+    triggers:
+      - trigger: template
+        value_template: >
+          {% set r = states('input_select.aircon_reason') %}
+          {% set c = states('__AIRCON_CLIMATE__') %}
+          {% if c in ['unavailable', 'unknown'] or r == 'manual' %}false
+          {% elif r == 'off' %}{{ c != 'off' }}
+          {% elif r == 'fan' %}{{ c != 'fan_only' }}
+          {% else %}{{ c != 'cool' or state_attr('__AIRCON_CLIMATE__', 'temperature') | float(0)
+                       != states('input_number.aircon_commanded_temp') | float(0) }}{% endif %}
+        for:
+          minutes: 1
+      # A template trigger only fires when its result CHANGES to true, so a mismatch that already
+      # existed when the rule was loaded or auto was switched on would never be noticed. Re-check.
+      - trigger: time_pattern
+        minutes: "/5"
+      - trigger: state
+        entity_id: input_boolean.aircon_auto
+        to: "on"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.aircon_auto
+        state: "on"
+      # The same test, and the aircon AND the rules' own record unchanged for 1 min. The record half
+      # closes a race seen live: this rule's /5 check ran in the same second as "on when occupied", after it had set reason occupied but before the unit had switched to cool.
+      # The aircon had been off for hours, so it looked settled, and a rule's own start was marked
+      # manual, which took the room out of the solar and price rules.
+      - condition: template
+        value_template: >
+          {% set r = states('input_select.aircon_reason') %}
+          {% set c = states('__AIRCON_CLIMATE__') %}
+          {% set settled = (now() - states.__AIRCON_CLIMATE__.last_updated).total_seconds() >= 60
+             and (now() - states.input_select.aircon_reason.last_changed).total_seconds() >= 60
+             and (now() - states.input_number.aircon_commanded_temp.last_updated).total_seconds() >= 60 %}
+          {% if c in ['unavailable', 'unknown'] or r == 'manual' or not settled %}false
+          {% elif r == 'off' %}{{ c != 'off' }}
+          {% elif r == 'fan' %}{{ c != 'fan_only' }}
+          {% else %}{{ c != 'cool' or state_attr('__AIRCON_CLIMATE__', 'temperature') | float(0)
+                       != states('input_number.aircon_commanded_temp') | float(0) }}{% endif %}
+    actions:
+      - action: input_select.select_option
+        target:
+          entity_id: input_select.aircon_reason
+        data:
+          option: manual
+
+  - id: aircon_never_heat
+    alias: "Aircon: never heat"
+    description: >-
+      Cooling only. If the aircon is in heat or heat_cool (auto) for 15 s, from
+      the remote, the phone app, the dashboard or anything else: back to cool if a rule is running
+      it (reason occupied or precool), to fan only on reason fan, otherwise off. Works whether or not the master switch is on.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: __AIRCON_CLIMATE__
+        to: [heat, heat_cool]
+        for:
+          seconds: 15   # well inside the manual-change rule's 1 min, so a room someone is in goes back to cool, not off
+      - trigger: time_pattern
+        minutes: "/5"
+    conditions:
+      - condition: state
+        entity_id: __AIRCON_CLIMATE__
+        state: [heat, heat_cool]
+    actions:
+      - variables:
+          was: "{{ states('__AIRCON_CLIMATE__') }}"
+          to: >-
+            {% set r = states('input_select.aircon_reason') %}
+            {{ 'cool' if r in ['occupied', 'precool'] else ('fan_only' if r == 'fan' else 'off') }}
+      - if:
+          - condition: state
+            entity_id: input_select.aircon_reason
+            state: [occupied, precool]
+        then:
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              hvac_mode: cool
+        else:
+          - if:
+              - condition: state
+                entity_id: input_select.aircon_reason
+                state: fan
+            then:
+              - action: climate.set_hvac_mode
+                target:
+                  entity_id: __AIRCON_CLIMATE__
+                data:
+                  hvac_mode: fan_only
+              - action: logbook.log
+                data:
+                  name: Aircon
+                  entity_id: __AIRCON_CLIMATE__
+                  message: "was in {{ was }}: set to fan_only (cooling only)"
+              - stop: Back to fan
+
+          - action: climate.set_hvac_mode
+            target:
+              entity_id: __AIRCON_CLIMATE__
+            data:
+              hvac_mode: "off"
+      - action: logbook.log
+        data:
+          name: Aircon
+          entity_id: __AIRCON_CLIMATE__
+          message: "was in {{ was }}: set to {{ to }} (cooling only)"

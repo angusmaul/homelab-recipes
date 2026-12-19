@@ -1,0 +1,112 @@
+# Helpers the aircon rules depend on, as YAML for configuration.yaml (or a package).
+#
+# WARNING: on the original install these were created in the UI, and the price and battery flags come
+# from a larger house-wide coordinator. This file is written for sharing from the documented design.
+# It has NOT been loaded on that install. Treat it as reviewed, not run.
+#
+# Substitute: __GRID_POWER__ (+ import / - export), __BATTERY_POWER__ (+ discharging / - charging),
+# __BATTERY_SOC__ (%), __BATTERY_RESERVE__ (%), __IMPORT_PRICE__ ($/kWh), __AIRCON_POWER__ (W),
+# __ROOM_TEMP__.
+# Check signs and units on your own install, and take grid and battery from the SAME source.
+
+# No `initial:` anywhere: with it, HA resets the value on every restart. Without it each number starts
+# at its `min`, so set them all once. The value used is beside each one.
+input_boolean:
+  aircon_auto:
+    name: Aircon auto               # master switch
+
+input_number:
+  aircon_start_temp: {name: Aircon start temperature, min: 20, max: 32, step: 0.5, unit_of_measurement: "°C"}   # tune: 27
+  aircon_solar_setpoint: {name: Aircon solar setpoint, min: 18, max: 30, step: 1, unit_of_measurement: "°C"}    # tune: 24
+  # A price hold asks for the grid setpoint + 1, so keep its max one below the unit's own limit (30 °C here).
+  aircon_grid_setpoint: {name: Aircon grid setpoint, min: 18, max: 29, step: 1, unit_of_measurement: "°C"}      # tune: 26
+  aircon_solar_on: {name: Aircon solar on, min: 0, max: 5000, step: 50, unit_of_measurement: W}                 # tune: 800
+  aircon_solar_off: {name: Aircon solar off, min: 0, max: 5000, step: 50, unit_of_measurement: W}               # tune: 200
+  aircon_precool_spare: {name: Aircon pre-cool spare, min: 0, max: 5000, step: 50, unit_of_measurement: W}      # tune: 1000
+  aircon_stop_deficit: {name: Aircon pre-cool stop deficit, min: 0, max: 3000, step: 50, unit_of_measurement: W} # tune: 300
+  aircon_battery_soc_min: {name: Battery first until, min: 50, max: 100, step: 1, unit_of_measurement: "%"}     # tune: 95
+  aircon_price_high: {name: Price hold on, min: 0, max: 2, step: 0.01}                                          # tune: 0.40
+  aircon_price_release: {name: Price hold off, min: 0, max: 2, step: 0.01}                                      # tune: 0.36
+  aircon_battery_empty_import: {name: Battery empty price, min: 0, max: 2, step: 0.01}                          # tune: 0.30
+  aircon_commanded_temp: {name: Aircon commanded temperature, min: 0, max: 35, step: 1}                         # written by the rules
+
+input_select:
+  aircon_reason:
+    name: Aircon reason             # written by the rules
+    options: ["off", occupied, precool, manual, fan]
+  aircon_override:
+    name: Aircon override           # "keep off" stays until you set it back to auto
+    options: [auto, keep off]
+
+input_datetime:
+  aircon_last_setpoint: {name: Aircon last setpoint change, has_date: true, has_time: true}
+  aircon_compressor_stopped: {name: Aircon compressor stopped, has_date: true, has_time: true}
+
+template:
+  - sensor:
+      - name: Aircon solar spare
+        unique_id: aircon_solar_spare
+        default_entity_id: sensor.aircon_solar_spare
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        availability: >
+          {{ is_number(states('__GRID_POWER__')) and is_number(states('__BATTERY_POWER__'))
+             and is_number(states('__BATTERY_SOC__')) }}
+        # Battery first: charging is spare only once it is nearly full; discharging is always a deficit.
+        # The aircon's own draw is added back, or switching it on would look like the sun going in.
+        state: >
+          {% set k = 1000 %}  {# 1000 if your sensors report kW, 1 for W #}
+          {% set grid = states('__GRID_POWER__') | float * k %}
+          {% set batt = states('__BATTERY_POWER__') | float * k %}
+          {% set charging = [0 - batt, 0] | max %}
+          {% set discharging = [batt, 0] | max %}
+          {% set full = states('__BATTERY_SOC__') | float
+                        >= states('input_number.aircon_battery_soc_min') | float(95) %}
+          {{ (0 - grid + (charging if full else 0) - discharging
+              + states('__AIRCON_POWER__') | float(0)) | round(0) }}
+  - binary_sensor:
+      - name: Import price negative
+        unique_id: import_price_negative
+        default_entity_id: binary_sensor.import_price_negative
+        state: "{{ states('__IMPORT_PRICE__') | float(1) < 0 }}"
+      - name: Aircon price hold
+        unique_id: aircon_price_hold
+        default_entity_id: binary_sensor.aircon_price_hold
+        # High for 2 minutes to come on, below the lower bar to go off. Without the gap a price that
+        # jumped between 37c and 43c switched it about 20 times in one evening. Keep the release bar
+        # below the other one, or the flag will chase its own state.
+        delay_on: "00:02:00"
+        state: >
+          {% set p = states('__IMPORT_PRICE__') | float(0) %}
+          {% if this.state == 'on' %}{{ p >= states('input_number.aircon_price_release') | float(0.36) }}
+          {% else %}{{ p >= states('input_number.aircon_price_high') | float(0.40) }}{% endif %}
+      - name: Aircon battery empty
+        unique_id: aircon_battery_empty
+        default_entity_id: binary_sensor.aircon_battery_empty
+        # An unavailable battery or price reads as "no", so a lost sensor never stops the cooling.
+        state: >
+          {{ states('input_select.aircon_override') == 'auto'
+             and states('__BATTERY_SOC__') | float(100) <= states('__BATTERY_RESERVE__') | float(0) + 2
+             and states('__IMPORT_PRICE__') | float(0)
+                 >= states('input_number.aircon_battery_empty_import') | float(0.30) }}
+      - name: Aircon precool ok
+        unique_id: aircon_precool_ok
+        default_entity_id: binary_sensor.aircon_precool_ok
+        state: >
+          {% set need = states('input_number.aircon_precool_spare') | float(1000) %}
+          {{ '11:00' <= now().strftime('%H:%M') < '16:30'
+             and states('__BATTERY_SOC__') | float(0) >= states('input_number.aircon_battery_soc_min') | float(95)
+             and states('__ROOM_TEMP__') | float(0) > states('input_number.aircon_grid_setpoint') | float(26)
+             and states('sensor.aircon_solar_spare_10m_avg') | float(-99999) >= need
+             and states('sensor.aircon_solar_spare') | float(-99999) >= need }}
+
+sensor:
+  - platform: statistics
+    name: Aircon solar spare 10m avg
+    unique_id: aircon_solar_spare_10m_avg
+    entity_id: sensor.aircon_solar_spare
+    state_characteristic: average_step
+    max_age:
+      minutes: 10
+    keep_last_sample: true
