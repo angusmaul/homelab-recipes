@@ -2,8 +2,8 @@
 
 Home Assistant automations that cool one room with a window air conditioner: on when someone is in
 and it's warm, a lower target on spare solar, a warmer one when power is dear, fan only when the
-window is open or the home battery is empty. Written up in *My Study Is a Server Room, So We Gave
-the Window Aircon a Brain* (link to follow).
+window is open or the home battery is empty. Written up in [My Study Is a Server Room, So We Gave
+the Window Aircon a Brain](https://geekconsulting.au/writing/study-aircon-brain/).
 
 ## Status
 
