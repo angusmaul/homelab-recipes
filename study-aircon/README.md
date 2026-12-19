@@ -16,7 +16,8 @@ price hold's on and off prices (checked with forced values and a replay of one d
 15-minute rest counted from that stop time, and fan only stopping without the 30-minute minimum.
 **Not run in this form:** this shared copy has never been run in Home Assistant. `helpers.yaml` is
 written from the design, the price and battery flags in it replace a larger house-wide coordinator,
-and one link was removed (a pre-cool giving way to a solar-heated spa).
+one link was removed (a pre-cool giving way to a solar-heated spa), and the never-heat rule also covers
+`auto`, a mode the original unit doesn't report.
 
 ## Files
 

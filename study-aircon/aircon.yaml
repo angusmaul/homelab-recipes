@@ -1,6 +1,7 @@
 # Window aircon rules: cool the room while someone is in it, lean on spare solar, and pre-cool the
 # empty room on spare solar. Copied from the deployed automations with house-specific IDs replaced
-# and one link removed (pre-cool giving way to a solar-heated spa). Helpers: helpers.yaml.
+# and one link removed (pre-cool giving way to a solar-heated spa). One addition: "never heat" also
+# covers the `auto` mode, which the original unit reports as heat_cool. Helpers: helpers.yaml.
 #
 # THE RULE THAT SHAPES EVERYTHING: solar never switches the aircon on or off while someone is in the
 # room. It only moves the setpoint, and the unit's own thermostat cycles the compressor.
@@ -795,14 +796,14 @@ automations:
   - id: aircon_never_heat
     alias: "Aircon: never heat"
     description: >-
-      Cooling only. If the aircon is in heat or heat_cool (auto) for 15 s, from
+      Cooling only. If the aircon is in heat, heat_cool or auto for 15 s, from
       the remote, the phone app, the dashboard or anything else: back to cool if a rule is running
       it (reason occupied or precool), to fan only on reason fan, otherwise off. Works whether or not the master switch is on.
     mode: single
     triggers:
       - trigger: state
         entity_id: __AIRCON_CLIMATE__
-        to: [heat, heat_cool]
+        to: [heat, heat_cool, auto]   # auto can heat on a reverse cycle unit
         for:
           seconds: 15   # well inside the manual-change rule's 1 min, so a room someone is in goes back to cool, not off
       - trigger: time_pattern
@@ -810,7 +811,7 @@ automations:
     conditions:
       - condition: state
         entity_id: __AIRCON_CLIMATE__
-        state: [heat, heat_cool]
+        state: [heat, heat_cool, auto]
     actions:
       - variables:
           was: "{{ states('__AIRCON_CLIMATE__') }}"
